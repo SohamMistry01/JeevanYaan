@@ -23,6 +23,7 @@ urlpatterns = [
     path('tools/resume-scanner/', views.resume_scanner_view, name='resume_scanner'),
     path('tools/roadmap-generator/', views.roadmap_creator_view, name='roadmap_creator'),
     path('tools/notes-assistant/', views.notes_assistant_view, name='notes_assistant'),
+    path('tools/notes-assistant/stream/', views.notes_assistant_stream_view, name='notes_assistant_stream'),
     path('tools/news-portal/', views.news_portal_view, name='news_portal'),
 
     # Streamlit app redirects

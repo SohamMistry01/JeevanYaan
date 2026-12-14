@@ -334,3 +334,19 @@ hr {
     /* Glow Animation */
     animation: logoGlow 2s ease-in-out infinite alternate;
 }
+
+/* Streaming cursor indicator */
+@keyframes streamBlink {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0; }
+}
+
+.markdown-body.streaming-cursor > :last-child:not(ul):not(ol)::after,
+.markdown-body.streaming-cursor > ul:last-child > li:last-child::after,
+.markdown-body.streaming-cursor > ol:last-child > li:last-child::after,
+.markdown-body.streaming-cursor:empty::after {
+    content: "▋";
+    color: #38bdf8;
+    margin-left: 4px;
+    animation: streamBlink 1s step-end infinite;
+}

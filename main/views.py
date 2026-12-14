@@ -626,6 +626,64 @@ def notes_assistant_view(request):
         'custom_instruction': custom_instruction
     })
 
+
+def notes_assistant_stream_view(request):
+    """Stream notes assistant progress and final markdown tokens as NDJSON."""
+    import json
+    from django.http import JsonResponse, StreamingHttpResponse
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed.'}, status=405)
+
+    from main.utils.rate_limiter import check_and_get_limit
+
+    can_use, limit_context = check_and_get_limit(request.user, 'notes_assistant')
+    if not can_use:
+        status_code = 401 if not request.user.is_authenticated else 429
+        return JsonResponse({'error': limit_context}, status=status_code)
+
+    uploaded_files = request.FILES.getlist('files')
+    user_intent = request.POST.get('user_intent', 'summary')
+    custom_instruction = request.POST.get('custom_instruction', '')
+
+    if not uploaded_files:
+        return JsonResponse({'error': 'Please upload at least one file.'}, status=400)
+    if len(uploaded_files) > 5:
+        return JsonResponse({'error': 'You can upload a maximum of 5 files at a time.'}, status=400)
+
+    try:
+        from main.utils.notes_assistant import process_uploaded_files, stream_notes_pipeline
+
+        # Extract text synchronously before returning StreamingHttpResponse so
+        # Django temporary uploaded files are already read before streaming begins.
+        file_contents = process_uploaded_files(uploaded_files)
+    except Exception as e:
+        return JsonResponse({'error': f'An error occurred during file extraction: {str(e)}'}, status=500)
+
+    if not file_contents:
+        return JsonResponse(
+            {'error': 'Could not extract text from the uploaded files. Please check if they are valid .txt, .pdf, or .docx files.'},
+            status=400
+        )
+
+    def event_stream():
+        try:
+            for event in stream_notes_pipeline(file_contents, user_intent, custom_instruction):
+                if event.get('type') == 'done' and limit_context is not None:
+                    limit_context.usage_count += 1
+                    limit_context.save()
+                yield json.dumps(event) + '\n'
+        except Exception as e:
+            yield json.dumps({'type': 'error', 'message': f'An error occurred during processing: {str(e)}'}) + '\n'
+
+    response = StreamingHttpResponse(
+        event_stream(),
+        content_type='application/x-ndjson; charset=utf-8'
+    )
+    response['Cache-Control'] = 'no-cache'
+    response['X-Accel-Buffering'] = 'no'
+    return response
+
 # -------------------
 # TOOL: NEWS PORTAL 
 # -------------------

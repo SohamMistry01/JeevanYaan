@@ -1,10 +1,11 @@
 import os
 import operator
 import tiktoken
-from typing import List, TypedDict, Annotated
+from typing import List, TypedDict, Annotated, Iterator, Dict, Any
 from langchain_groq import ChatGroq
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import Send
 from dotenv import load_dotenv
@@ -29,6 +30,8 @@ FINAL_MODEL = "openai/gpt-oss-120b"
 CHUNK_TOKEN_LIMIT = 1500
 
 def consistency(response):
+    if not response:
+        return 0.0
     return len(set(response)) / len(response)
 
 # -------------------------------
@@ -145,7 +148,8 @@ def process_file_node(state: FileProcessingState):
         llm = ChatGroq(
             model=model_name,
             temperature=0.3,
-            api_key=GROQ_API_KEY
+            api_key=GROQ_API_KEY,
+            disable_streaming=True
         )
 
         prompt = ChatPromptTemplate.from_template(
@@ -165,17 +169,39 @@ def process_file_node(state: FileProcessingState):
             msg = chain.invoke({"content": chunk})
             
             # ✅ Log Metadata for each chunk
-            log_response_metadata(msg.response_metadata, f"Notes Assistant (Chunk {i+1})")
+            log_response_metadata(_build_metadata_for_logging(msg, model_name), f"Notes Assistant (Chunk {i+1})")
             processed_chunks.append(msg.content.strip())
         except Exception as e:
             processed_chunks.append(f"[Error processing chunk: {e}]")
 
     return {"file_outputs": ["\n\n".join(processed_chunks)]}
 
-def generate_final_output_node(state: OverallState):
+def _build_metadata_for_logging(msg, model_name: str) -> dict:
+    """Normalize streaming AIMessageChunk metadata for log_response_metadata."""
+    metadata = dict(getattr(msg, "response_metadata", None) or {})
+    if "model_name" not in metadata:
+        metadata["model_name"] = model_name
+
+    if "token_usage" not in metadata:
+        usage_metadata = getattr(msg, "usage_metadata", None)
+        if usage_metadata:
+            input_tokens = usage_metadata.get("input_tokens", 0)
+            output_tokens = usage_metadata.get("output_tokens", 0)
+            total_tokens = usage_metadata.get("total_tokens", input_tokens + output_tokens)
+            metadata["token_usage"] = {
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "total_tokens": total_tokens,
+            }
+
+    return metadata
+
+
+def generate_final_output_node(state: OverallState, config: RunnableConfig = None):
     combined_content = "\n\n".join(state["file_outputs"])
     intent = state["user_intent"]
     custom_instruction = state.get("custom_instruction", "")
+    stream_final = bool((config or {}).get("configurable", {}).get("stream_final", False))
 
     if intent == "summary":
         instruction = """
@@ -224,14 +250,24 @@ def generate_final_output_node(state: OverallState):
     )
 
     chain = final_prompt | llm
+    chain_input = {"instruction": instruction, "content": combined_content}
     
     try:
-        msg = chain.invoke({"instruction": instruction, "content": combined_content})
+        if stream_final:
+            full_msg = None
+            for chunk in chain.stream(chain_input):
+                full_msg = chunk if full_msg is None else full_msg + chunk
+            if full_msg is None:
+                raise ValueError("No response received from model.")
+            msg = full_msg
+        else:
+            msg = chain.invoke(chain_input)
         
         # ✅ Log Metadata
-        log_response_metadata(msg.response_metadata, "Notes Assistant (Final)")
-        print("[NOTES ASSISTANT Consistency Value] : ", consistency(msg.content))
-        result = msg.content
+        metadata = _build_metadata_for_logging(msg, FINAL_MODEL)
+        log_response_metadata(metadata, "Notes Assistant (Final)")
+        result = msg.content if isinstance(msg.content, str) else str(msg.content)
+        print("[NOTES ASSISTANT Consistency Value] : ", consistency(result))
     except Exception as e:
         result = f"Error generating final output: {e}"
 
@@ -273,3 +309,81 @@ def run_notes_pipeline(file_contents: List[str], user_intent: str, custom_instru
     })
 
     return result["final_output"]
+
+
+def stream_notes_pipeline(
+    file_contents: List[str],
+    user_intent: str,
+    custom_instruction: str = ""
+) -> Iterator[Dict[str, Any]]:
+    """
+    Streaming entry point that emits structured events:
+      - {"type": "status", "message": "..."} during Stage 1 file normalization
+      - {"type": "chunk", "content": "..."} during Stage 2 final generation
+      - {"type": "done"} when final output completes successfully
+      - {"type": "error", "message": "..."} on failure
+    """
+    if not file_contents:
+        yield {"type": "error", "message": "No readable content found in the uploaded files."}
+        return
+
+    total_files = len(file_contents)
+    processed_files = 0
+    streamed_any_chunk = False
+    final_output_error = None
+
+    yield {
+        "type": "status",
+        "message": f"Normalizing {total_files} file{'s' if total_files != 1 else ''}..."
+    }
+
+    try:
+        events = app_graph.stream(
+            {
+                "file_contents": file_contents,
+                "user_intent": user_intent,
+                "custom_instruction": custom_instruction,
+                "file_outputs": []
+            },
+            config={"configurable": {"stream_final": True}},
+            stream_mode=["messages", "updates"]
+        )
+
+        for mode, payload in events:
+            if mode == "updates":
+                if "process_file" in payload:
+                    processed_files += 1
+                    if processed_files < total_files:
+                        yield {
+                            "type": "status",
+                            "message": f"Normalized {processed_files}/{total_files} files..."
+                        }
+                    else:
+                        yield {
+                            "type": "status",
+                            "message": "Generating final output..."
+                        }
+                elif "generate_final_output" in payload:
+                    final_output = payload["generate_final_output"].get("final_output", "")
+                    if isinstance(final_output, str) and final_output.startswith("Error generating final output:"):
+                        final_output_error = final_output
+            elif mode == "messages":
+                message_chunk, metadata = payload
+                if metadata.get("langgraph_node") != "generate_final_output":
+                    continue
+                content = getattr(message_chunk, "content", "")
+                if isinstance(content, str) and content:
+                    streamed_any_chunk = True
+                    yield {"type": "chunk", "content": content}
+
+        if final_output_error:
+            yield {"type": "error", "message": final_output_error}
+            return
+
+        if not streamed_any_chunk:
+            yield {"type": "error", "message": "No output was generated by the model."}
+            return
+
+        yield {"type": "done"}
+    except Exception as e:
+        yield {"type": "error", "message": f"An error occurred during streaming: {str(e)}"}

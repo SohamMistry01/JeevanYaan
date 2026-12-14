@@ -8,12 +8,6 @@
     <link rel="stylesheet" href="{% static 'css/styles.css' %}">
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <script>
-        function showLoading() {
-            document.querySelector('.loading-msg').style.display = 'block';
-            document.querySelector('.submit-btn').disabled = true;
-            document.querySelector('.submit-btn').innerText = "Processing Files... ⏳";
-        }
-
         function toggleCustomInput() {
             var intent = document.getElementById("user_intent").value;
             var customBox = document.getElementById("custom_instruction_box");
@@ -40,6 +34,15 @@
             color: #bdc3c7;
             font-style: italic;
         }
+        .stream-error {
+            display: none;
+            margin-top: 15px;
+            padding: 14px 18px;
+            border-radius: 8px;
+            background: rgba(239, 68, 68, 0.15);
+            border-left: 4px solid #ef4444;
+            color: #fecaca;
+        }
     </style>
 </head>
 <body onload="toggleCustomInput()">
@@ -55,7 +58,7 @@
             Upload your lecture notes or assignments (PDF, DOCX, TXT) and let AI generate summaries, revision notes, or practice questions.
         </p>
 
-        <form method="post" enctype="multipart/form-data" class="tool-form" onsubmit="showLoading()">
+        <form id="notes-form" method="post" enctype="multipart/form-data" class="tool-form" data-stream-url="{% url 'notes_assistant_stream' %}">
             {% csrf_token %}
             
             <div class="form-group">
@@ -76,38 +79,218 @@
 
             <div class="form-group" id="custom_instruction_box" style="display: none;">
                 <label for="custom_instruction">Custom Instruction</label>
-                <input type="text" name="custom_instruction" value="{{ custom_instruction }}" placeholder="e.g., Explain the key concepts in simple terms">
+                <input type="text" id="custom_instruction" name="custom_instruction" value="{{ custom_instruction }}" placeholder="e.g., Explain the key concepts in simple terms">
             </div>
 
-            <button type="submit" class="submit-btn">🚀 Process Documents</button>
-            <div class="loading-msg">Reading files and generating content... This might take a minute.</div>
+            <button id="submit-btn" type="submit" class="submit-btn">🚀 Process Documents</button>
+            <div id="loading-msg" class="loading-msg">Reading files and generating content... This might take a minute.</div>
         </form>
 
-        {% if result %}
-        <div class="result-section">
-            <h2>✅ AI Generated Output</h2>
+        <div id="result-section" class="result-section" style="display: {% if result %}block{% else %}none{% endif %};">
+            <h2 id="result-heading">✅ AI Generated Output</h2>
             <hr>
-            
-            <div id="markdown-content" class="markdown-body">
-                {{ result }}
-            </div>
 
-            <form method="post" style="margin-top: 30px;">
+            <div id="stream-error" class="stream-error" role="alert"></div>
+            <div id="markdown-content" class="markdown-body">{% if result %}{{ result }}{% endif %}</div>
+
+            <form id="pdf-form" method="post" style="margin-top: 30px; display: {% if result %}block{% else %}none{% endif %};">
                 {% csrf_token %}
-                <input type="hidden" name="pdf_content" value="{{ result }}">
+                <input type="hidden" id="pdf-content" name="pdf_content" value="{% if result %}{{ result }}{% endif %}">
                 <button type="submit" name="download_pdf" value="true" class="submit-btn" style="background: #e67e22;">
                     📥 Download as PDF
                 </button>
             </form>
-
-            <script>
-                document.addEventListener("DOMContentLoaded", function() {
-                    var rawMarkdown = document.getElementById('markdown-content').textContent;
-                    document.getElementById('markdown-content').innerHTML = marked.parse(rawMarkdown);
-                });
-            </script>
         </div>
-        {% endif %}
+
+        <script>
+            document.addEventListener("DOMContentLoaded", function() {
+                var form = document.getElementById("notes-form");
+                var submitBtn = document.getElementById("submit-btn");
+                var loadingMsg = document.getElementById("loading-msg");
+                var resultSection = document.getElementById("result-section");
+                var resultHeading = document.getElementById("result-heading");
+                var streamError = document.getElementById("stream-error");
+                var markdownEl = document.getElementById("markdown-content");
+                var pdfForm = document.getElementById("pdf-form");
+                var pdfContentInput = document.getElementById("pdf-content");
+                var defaultBtnText = submitBtn.innerText;
+                var isStreaming = false;
+
+                function renderMarkdown(text) {
+                    markdownEl.innerHTML = text ? marked.parse(text) : "";
+                }
+
+                function showError(message) {
+                    resultSection.style.display = "block";
+                    resultHeading.textContent = "⚠️ Error";
+                    streamError.textContent = message;
+                    streamError.style.display = "block";
+                    pdfForm.style.display = "none";
+                }
+
+                // Render initial server-side fallback content if present.
+                var initialMarkdown = markdownEl.textContent;
+                if (initialMarkdown.trim().length > 0) {
+                    renderMarkdown(initialMarkdown);
+                }
+
+                form.addEventListener("submit", async function(event) {
+                    if (!window.fetch || !window.ReadableStream || !window.TextDecoder) {
+                        return; // Fall back to standard POST if browser lacks streaming APIs.
+                    }
+
+                    event.preventDefault();
+                    if (isStreaming) {
+                        return;
+                    }
+
+                    isStreaming = true;
+                    submitBtn.disabled = true;
+                    submitBtn.innerText = "Processing Files... ⏳";
+                    loadingMsg.textContent = "Uploading and extracting text from files...";
+                    loadingMsg.style.display = "block";
+
+                    streamError.style.display = "none";
+                    streamError.textContent = "";
+                    markdownEl.innerHTML = "";
+                    markdownEl.classList.remove("streaming-cursor");
+                    pdfForm.style.display = "none";
+                    pdfContentInput.value = "";
+                    resultSection.style.display = "none";
+
+                    var rawMarkdown = "";
+                    var receivedFirstChunk = false;
+                    var completed = false;
+                    var hadError = false;
+                    var rafId = null;
+
+                    function scheduleRender() {
+                        if (rafId !== null) {
+                            return;
+                        }
+                        rafId = window.requestAnimationFrame(function() {
+                            rafId = null;
+                            renderMarkdown(rawMarkdown);
+                        });
+                    }
+
+                    function flushRender() {
+                        if (rafId !== null) {
+                            window.cancelAnimationFrame(rafId);
+                            rafId = null;
+                        }
+                        renderMarkdown(rawMarkdown);
+                    }
+
+                    function handleEvent(payload) {
+                        if (payload.type === "status") {
+                            loadingMsg.textContent = payload.message || "Processing...";
+                            loadingMsg.style.display = "block";
+                        } else if (payload.type === "chunk") {
+                            if (!receivedFirstChunk) {
+                                receivedFirstChunk = true;
+                                loadingMsg.textContent = "Streaming response...";
+                            }
+                            rawMarkdown += payload.content || "";
+                            scheduleRender();
+                        } else if (payload.type === "done") {
+                            completed = true;
+                            flushRender();
+                            markdownEl.classList.remove("streaming-cursor");
+                            resultHeading.textContent = "✅ AI Generated Output";
+                            loadingMsg.style.display = "none";
+                            if (rawMarkdown.trim().length > 0) {
+                                pdfContentInput.value = rawMarkdown;
+                                pdfForm.style.display = "block";
+                            }
+                        } else if (payload.type === "error") {
+                            hadError = true;
+                            flushRender();
+                            markdownEl.classList.remove("streaming-cursor");
+                            loadingMsg.style.display = "none";
+                            showError(payload.message || "An error occurred while generating notes.");
+                        }
+                    }
+
+                    try {
+                        var streamUrl = form.getAttribute("data-stream-url");
+                        var response = await fetch(streamUrl, {
+                            method: "POST",
+                            body: new FormData(form),
+                            credentials: "same-origin"
+                        });
+
+                        if (!response.ok) {
+                            var errorMessage = "Request failed (" + response.status + ").";
+                            try {
+                                var errData = await response.json();
+                                if (errData && errData.error) {
+                                    errorMessage = errData.error;
+                                }
+                            } catch (_) {
+                                // Keep fallback HTTP status error message.
+                            }
+                            loadingMsg.style.display = "none";
+                            showError(errorMessage);
+                            return;
+                        }
+
+                        if (!response.body) {
+                            throw new Error("Streaming response body is unavailable.");
+                        }
+
+                        resultSection.style.display = "block";
+                        resultHeading.textContent = "⏳ Generating Output...";
+                        markdownEl.classList.add("streaming-cursor");
+
+                        var reader = response.body.getReader();
+                        var decoder = new TextDecoder("utf-8");
+                        var buffer = "";
+
+                        while (true) {
+                            var result = await reader.read();
+                            if (result.done) {
+                                break;
+                            }
+
+                            buffer += decoder.decode(result.value, { stream: true });
+                            var lines = buffer.split("\n");
+                            buffer = lines.pop();
+
+                            for (var i = 0; i < lines.length; i++) {
+                                var line = lines[i].trim();
+                                if (!line) {
+                                    continue;
+                                }
+                                handleEvent(JSON.parse(line));
+                            }
+                        }
+
+                        buffer += decoder.decode();
+                        var trailing = buffer.trim();
+                        if (trailing) {
+                            handleEvent(JSON.parse(trailing));
+                        }
+
+                        if (!completed && !hadError) {
+                            flushRender();
+                            markdownEl.classList.remove("streaming-cursor");
+                            loadingMsg.style.display = "none";
+                            showError("Stream ended unexpectedly before completion. Please try again.");
+                        }
+                    } catch (err) {
+                        flushRender();
+                        markdownEl.classList.remove("streaming-cursor");
+                        loadingMsg.style.display = "none";
+                        showError(err && err.message ? err.message : "Network error while streaming response.");
+                    } finally {
+                        isStreaming = false;
+                        submitBtn.disabled = false;
+                        submitBtn.innerText = defaultBtnText;
+                    }
+                });
+            });
+        </script>
     </div>
 
 </body>
