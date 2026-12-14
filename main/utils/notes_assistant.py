@@ -26,7 +26,7 @@ LLM_MODELS = [
 ]
 
 FINAL_MODEL = "openai/gpt-oss-120b"
-CHUNK_TOKEN_LIMIT = 3500
+CHUNK_TOKEN_LIMIT = 1500
 
 def consistency(response):
     return len(set(response)) / len(response)
