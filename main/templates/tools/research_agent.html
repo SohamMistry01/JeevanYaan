@@ -33,14 +33,16 @@
             color: #bdc3c7;
             font-style: italic;
         }
-    </style>
-    <script>
-        function showLoading() {
-            document.querySelector('.loading-msg').style.display = 'block';
-            document.querySelector('.submit-btn').disabled = true;
-            document.querySelector('.submit-btn').innerText = "Running Research Agent... ⏳";
+        .stream-error {
+            display: none;
+            margin-top: 15px;
+            padding: 14px 18px;
+            border-radius: 8px;
+            background: rgba(239, 68, 68, 0.15);
+            border-left: 4px solid #ef4444;
+            color: #fecaca;
         }
-    </script>
+    </style>
 </head>
 <body>
 
@@ -56,7 +58,7 @@
             the most relevant web articles for you.
         </p>
 
-        <form method="post" class="tool-form" onsubmit="showLoading()">
+        <form id="research-form" method="post" class="tool-form" data-stream-url="{% url 'research_agent_stream' %}">
             {% csrf_token %}
             
             <div class="form-group">
@@ -65,39 +67,243 @@
                        placeholder="e.g. Learning Styles in High School Students">
             </div>
 
-            <button type="submit" class="submit-btn">🔎 Summarize Research</button>
-            <div class="loading-msg">The AI agent is searching and reading articles... This may take a moment.</div>
+            <button id="submit-btn" type="submit" class="submit-btn">🔎 Summarize Research</button>
+            <div id="loading-msg" class="loading-msg">The AI agent is searching and reading articles... This may take a moment.</div>
         </form>
 
-        {% if result %}
-        <div class="result-section">
-            <h2>📝 Summary</h2>
+        <div id="result-section" class="result-section" style="display: {% if result %}block{% else %}none{% endif %};">
+            <h2 id="result-heading">📝 Summary</h2>
             <hr>
-            <div id="markdown-content" class="markdown-body">
-                {{ result.summary }}
-            </div>
+            <div id="stream-error" class="stream-error" role="alert"></div>
+            <div id="markdown-content" class="markdown-body">{% if result %}{{ result.summary }}{% endif %}</div>
 
-            {% if result.urls %}
-            <div style="margin-top: 30px;">
+            <div id="sources-section" style="margin-top: 30px; display: {% if result and result.urls %}block{% else %}none{% endif %};">
                 <h3>📚 Sources</h3>
-                <ul class="source-list">
-                    {% for url in result.urls %}
-                    <li>
-                        <a href="{{ url }}" target="_blank">🔗 {{ url }}</a>
-                    </li>
-                    {% endfor %}
+                <ul id="source-list" class="source-list">
+                    {% if result and result.urls %}
+                        {% for url in result.urls %}
+                        <li>
+                            <a href="{{ url }}" target="_blank" rel="noopener noreferrer">🔗 {{ url }}</a>
+                        </li>
+                        {% endfor %}
+                    {% endif %}
                 </ul>
             </div>
-            {% endif %}
-            
-            <script>
-                document.addEventListener("DOMContentLoaded", function() {
-                    var rawMarkdown = document.getElementById('markdown-content').textContent;
-                    document.getElementById('markdown-content').innerHTML = marked.parse(rawMarkdown);
-                });
-            </script>
         </div>
-        {% endif %}
+
+        <script>
+            document.addEventListener("DOMContentLoaded", function() {
+                var form = document.getElementById("research-form");
+                var submitBtn = document.getElementById("submit-btn");
+                var loadingMsg = document.getElementById("loading-msg");
+                var resultSection = document.getElementById("result-section");
+                var resultHeading = document.getElementById("result-heading");
+                var streamError = document.getElementById("stream-error");
+                var markdownEl = document.getElementById("markdown-content");
+                var sourcesSection = document.getElementById("sources-section");
+                var sourceList = document.getElementById("source-list");
+                var defaultBtnText = submitBtn.innerText;
+                var isStreaming = false;
+
+                function renderMarkdown(text) {
+                    markdownEl.innerHTML = text ? marked.parse(text) : "";
+                }
+
+                function renderSources(urls) {
+                    sourceList.textContent = "";
+                    if (!Array.isArray(urls) || urls.length === 0) {
+                        sourcesSection.style.display = "none";
+                        return;
+                    }
+
+                    var renderedAny = false;
+                    for (var i = 0; i < urls.length; i++) {
+                        var url = urls[i];
+                        if (typeof url !== "string" || (!url.startsWith("https://") && !url.startsWith("http://"))) {
+                            continue;
+                        }
+                        var li = document.createElement("li");
+                        var link = document.createElement("a");
+                        link.href = url;
+                        link.target = "_blank";
+                        link.rel = "noopener noreferrer";
+                        link.textContent = "🔗 " + url;
+                        li.appendChild(link);
+                        sourceList.appendChild(li);
+                        renderedAny = true;
+                    }
+                    sourcesSection.style.display = renderedAny ? "block" : "none";
+                }
+
+                function showError(message) {
+                    resultSection.style.display = "block";
+                    resultHeading.textContent = "⚠️ Error";
+                    streamError.textContent = message;
+                    streamError.style.display = "block";
+                }
+
+                // Render initial server-side fallback content if present.
+                var initialMarkdown = markdownEl.textContent;
+                if (initialMarkdown.trim().length > 0) {
+                    renderMarkdown(initialMarkdown);
+                }
+
+                form.addEventListener("submit", async function(event) {
+                    if (!window.fetch || !window.ReadableStream || !window.TextDecoder) {
+                        return; // Fall back to standard POST if browser lacks streaming APIs.
+                    }
+
+                    event.preventDefault();
+                    if (isStreaming) {
+                        return;
+                    }
+
+                    isStreaming = true;
+                    submitBtn.disabled = true;
+                    submitBtn.innerText = "Running Research Agent... ⏳";
+                    loadingMsg.textContent = "Starting research agent...";
+                    loadingMsg.style.display = "block";
+
+                    streamError.style.display = "none";
+                    streamError.textContent = "";
+                    markdownEl.innerHTML = "";
+                    markdownEl.classList.remove("streaming-cursor");
+                    sourceList.textContent = "";
+                    sourcesSection.style.display = "none";
+                    resultSection.style.display = "none";
+
+                    var rawMarkdown = "";
+                    var receivedFirstChunk = false;
+                    var completed = false;
+                    var hadError = false;
+                    var rafId = null;
+
+                    function scheduleRender() {
+                        if (rafId !== null) {
+                            return;
+                        }
+                        rafId = window.requestAnimationFrame(function() {
+                            rafId = null;
+                            renderMarkdown(rawMarkdown);
+                        });
+                    }
+
+                    function flushRender() {
+                        if (rafId !== null) {
+                            window.cancelAnimationFrame(rafId);
+                            rafId = null;
+                        }
+                        renderMarkdown(rawMarkdown);
+                    }
+
+                    function handleEvent(payload) {
+                        if (payload.type === "status") {
+                            loadingMsg.textContent = payload.message || "Researching...";
+                            loadingMsg.style.display = "block";
+                        } else if (payload.type === "sources") {
+                            renderSources(payload.urls);
+                            resultSection.style.display = "block";
+                        } else if (payload.type === "chunk") {
+                            if (!receivedFirstChunk) {
+                                receivedFirstChunk = true;
+                                loadingMsg.textContent = "Streaming summary...";
+                            }
+                            rawMarkdown += payload.content || "";
+                            scheduleRender();
+                        } else if (payload.type === "done") {
+                            completed = true;
+                            flushRender();
+                            markdownEl.classList.remove("streaming-cursor");
+                            resultHeading.textContent = "📝 Summary";
+                            loadingMsg.style.display = "none";
+                        } else if (payload.type === "error") {
+                            hadError = true;
+                            flushRender();
+                            markdownEl.classList.remove("streaming-cursor");
+                            loadingMsg.style.display = "none";
+                            showError(payload.message || "An error occurred during the research process.");
+                        }
+                    }
+
+                    try {
+                        var streamUrl = form.getAttribute("data-stream-url");
+                        var response = await fetch(streamUrl, {
+                            method: "POST",
+                            body: new FormData(form),
+                            credentials: "same-origin"
+                        });
+
+                        if (!response.ok) {
+                            var errorMessage = "Request failed (" + response.status + ").";
+                            try {
+                                var errData = await response.json();
+                                if (errData && errData.error) {
+                                    errorMessage = errData.error;
+                                }
+                            } catch (_) {
+                                // Keep fallback HTTP status error message.
+                            }
+                            loadingMsg.style.display = "none";
+                            showError(errorMessage);
+                            return;
+                        }
+
+                        if (!response.body) {
+                            throw new Error("Streaming response body is unavailable.");
+                        }
+
+                        resultSection.style.display = "block";
+                        resultHeading.textContent = "⏳ Researching...";
+                        markdownEl.classList.add("streaming-cursor");
+
+                        var reader = response.body.getReader();
+                        var decoder = new TextDecoder("utf-8");
+                        var buffer = "";
+
+                        while (true) {
+                            var result = await reader.read();
+                            if (result.done) {
+                                break;
+                            }
+
+                            buffer += decoder.decode(result.value, { stream: true });
+                            var lines = buffer.split("\n");
+                            buffer = lines.pop();
+
+                            for (var i = 0; i < lines.length; i++) {
+                                var line = lines[i].trim();
+                                if (!line) {
+                                    continue;
+                                }
+                                handleEvent(JSON.parse(line));
+                            }
+                        }
+
+                        buffer += decoder.decode();
+                        var trailing = buffer.trim();
+                        if (trailing) {
+                            handleEvent(JSON.parse(trailing));
+                        }
+
+                        if (!completed && !hadError) {
+                            flushRender();
+                            markdownEl.classList.remove("streaming-cursor");
+                            loadingMsg.style.display = "none";
+                            showError("Stream ended unexpectedly before completion. Please try again.");
+                        }
+                    } catch (err) {
+                        flushRender();
+                        markdownEl.classList.remove("streaming-cursor");
+                        loadingMsg.style.display = "none";
+                        showError(err && err.message ? err.message : "Network error while streaming response.");
+                    } finally {
+                        isStreaming = false;
+                        submitBtn.disabled = false;
+                        submitBtn.innerText = defaultBtnText;
+                    }
+                });
+            });
+        </script>
     </div>
 
 </body>

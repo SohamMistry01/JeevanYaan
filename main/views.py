@@ -471,6 +471,46 @@ def research_agent_view(request):
     
     return render(request, 'tools/research_agent.html', {'result': result})
 
+
+def research_agent_stream_view(request):
+    """Stream research agent progress, sources, and summary tokens as NDJSON."""
+    import json
+    from django.http import JsonResponse, StreamingHttpResponse
+
+    if request.method != 'POST':
+        return JsonResponse({'error': 'Method not allowed.'}, status=405)
+
+    from main.utils.rate_limiter import check_and_get_limit
+
+    can_use, limit_context = check_and_get_limit(request.user, 'research_agent')
+    if not can_use:
+        status_code = 401 if not request.user.is_authenticated else 429
+        return JsonResponse({'error': limit_context}, status=status_code)
+
+    topic = (request.POST.get('topic') or '').strip()
+    if not topic:
+        return JsonResponse({'error': 'Please enter a research topic.'}, status=400)
+
+    from main.utils.research_agent import stream_research_summary
+
+    def event_stream():
+        try:
+            for event in stream_research_summary(topic):
+                if event.get('type') == 'done' and limit_context is not None:
+                    limit_context.usage_count += 1
+                    limit_context.save()
+                yield json.dumps(event) + '\n'
+        except Exception as e:
+            yield json.dumps({'type': 'error', 'message': f'An error occurred during the research process: {str(e)}'}) + '\n'
+
+    response = StreamingHttpResponse(
+        event_stream(),
+        content_type='application/x-ndjson; charset=utf-8'
+    )
+    response['Cache-Control'] = 'no-cache'
+    response['X-Accel-Buffering'] = 'no'
+    return response
+
 # -------------------
 # TOOL: RESUME SCANNER
 # -------------------

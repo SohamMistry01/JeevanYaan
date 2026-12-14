@@ -20,6 +20,7 @@ urlpatterns = [
     path('tools/mental-health-analyzer/', views.mental_health_analyzer_view, name='mental_health_analyzer'),
     path('tools/quiz-maker/', views.quiz_maker_view, name='quiz_maker'),
     path('tools/research-agent/', views.research_agent_view, name='research_agent'),
+    path('tools/research-agent/stream/', views.research_agent_stream_view, name='research_agent_stream'),
     path('tools/resume-scanner/', views.resume_scanner_view, name='resume_scanner'),
     path('tools/roadmap-generator/', views.roadmap_creator_view, name='roadmap_creator'),
     path('tools/notes-assistant/', views.notes_assistant_view, name='notes_assistant'),
